@@ -21,6 +21,10 @@ It measures your download speed by discovering test endpoints and fetching data 
 
 The goal is to offer a simple, lightweight alternative for checking connection performance.
 
+## :movie_camera: Demo
+
+https://github.com/user-attachments/assets/84f0af1b-b337-46d6-a516-af4f7af4fbb1
+
 ## :rocket: Get Started
 
 ### :zap: How to install
