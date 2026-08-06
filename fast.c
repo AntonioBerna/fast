@@ -44,12 +44,20 @@ typedef struct {
 	int target_count;
 } fast_info_t;
 
+typedef enum {
+	UI_PHASE_DOWNLOAD,
+	UI_PHASE_UPLOAD,
+	UI_PHASE_DONE
+} ui_phase_t;
+
 typedef struct {
 	bool tty;
 	bool raw;
 	int lines;
 	FILE *stream;
 	struct termios saved;
+	double shown_download;
+	double shown_upload;
 } ui_t;
 
 typedef struct {
@@ -380,7 +388,20 @@ static void ui_stop(ui_t *ui, bool newline) {
 	ui->lines = 0;
 }
 
-static void ui_render(ui_t *ui, const options_t *options, const fast_info_t *fast, const result_t *result, bool final) {
+static double ui_ease(double shown, double target) {
+	/* UI-only low-pass filter: keeps the number calm without changing the measurement. */
+	if (shown <= 0.0 || target <= 0.0) return target;
+	return shown + (target - shown) * 0.14;
+}
+
+static const char *ui_breath_frame(void) {
+	/* One slow cycle every ~1.5 s. Fixed-width glyphs avoid horizontal jitter. */
+	static const char *frames[] = {"·", "∙", "•", "●", "•", "∙"};
+	const size_t count = sizeof(frames) / sizeof(frames[0]);
+	return frames[(size_t) (now_seconds() * 4.0) % count];
+}
+
+static void ui_render(ui_t *ui, const options_t *options, const fast_info_t *fast, const result_t *result, ui_phase_t phase) {
 	if (!ui->tty) return;
 
 	char servers[512];
@@ -388,16 +409,28 @@ static void ui_render(ui_t *ui, const options_t *options, const fast_info_t *fas
 	char latency[256];
 	char client[256];
 	char server[576];
-	static const char *spinner[] = {"◜", "◠", "◝", "◞", "◡", "◟"};
-	const char *frame = spinner[(int) (now_seconds() * 12.0) % (int) (sizeof(spinner) / sizeof(spinner[0]))];
-	double down = final ? result->download : result->cur_download;
-	double up = final ? result->upload : result->cur_upload;
+	const bool final = phase == UI_PHASE_DONE;
+	const char *frame = final ? "✓" : ui_breath_frame();
+
+	if (final) {
+		ui->shown_download = result->download;
+		ui->shown_upload = result->upload;
+	} else {
+		ui->shown_download = ui_ease(ui->shown_download, result->cur_download);
+		ui->shown_upload = ui_ease(ui->shown_upload, result->cur_upload);
+	}
 
 	join_servers(fast, servers, sizeof(servers));
-	if (options->upload) {
-		snprintf(main_line, sizeof(main_line), "%s %.2f Mbps down / %.2f Mbps up", final ? " " : frame, down, up);
+	if (final) {
+		if (options->upload) {
+			snprintf(main_line, sizeof(main_line), "%s  %.2f Mbps down  ·  %.2f Mbps up", frame, ui->shown_download, ui->shown_upload);
+		} else {
+			snprintf(main_line, sizeof(main_line), "%s  %.2f Mbps down", frame, ui->shown_download);
+		}
+	} else if (phase == UI_PHASE_UPLOAD) {
+		snprintf(main_line, sizeof(main_line), "%s  Upload    %.2f Mbps", frame, ui->shown_upload);
 	} else {
-		snprintf(main_line, sizeof(main_line), "%s %.2f Mbps down", final ? " " : frame, down);
+		snprintf(main_line, sizeof(main_line), "%s  Download  %.2f Mbps", frame, ui->shown_download);
 	}
 
 	ui_clear(ui);
@@ -516,7 +549,7 @@ static int meter_progress(void *userdata, curl_off_t dltotal, curl_off_t dlnow, 
 		}
 	}
 	if (meter->ui->tty && t - meter->last_draw >= 0.05) {
-		ui_render(meter->ui, meter->options, meter->fast, meter->result, false);
+		ui_render(meter->ui, meter->options, meter->fast, meter->result, meter->upload ? UI_PHASE_UPLOAD : UI_PHASE_DOWNLOAD);
 		meter->last_draw = t;
 	}
 	return 0;
@@ -787,7 +820,7 @@ int main(int argc, char **argv) {
 	}
 
 	if (ui.tty) {
-		ui_render(&ui, &options, &fast, &result, true);
+		ui_render(&ui, &options, &fast, &result, UI_PHASE_DONE);
 		ui_stop(&ui, true);
 	}
 	if (options.json) {
