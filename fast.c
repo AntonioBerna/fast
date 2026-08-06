@@ -107,6 +107,15 @@ static bool needs_latency(const options_t *options) {
 	return options->json || options->verbose;
 }
 
+static bool should_run_upload(const options_t *options) {
+	/*
+	 * Historical compatibility: --verbose used to enable upload implicitly.
+	 * Keep that behavior for human-readable output, while leaving --upload as
+	 * the explicit feature flag and --json as an output-format flag.
+	 */
+	return options->upload || (options->verbose && !options->json);
+}
+
 static void on_signal(int signum) {
 	(void) signum;
 	g_stop = 1;
@@ -422,7 +431,7 @@ static void ui_render(ui_t *ui, const options_t *options, const fast_info_t *fas
 
 	join_servers(fast, servers, sizeof(servers));
 	if (final) {
-		if (options->upload) {
+		if (should_run_upload(options)) {
 			snprintf(main_line, sizeof(main_line), "%s  %.2f Mbps down  ·  %.2f Mbps up", frame, ui->shown_download, ui->shown_upload);
 		} else {
 			snprintf(main_line, sizeof(main_line), "%s  %.2f Mbps down", frame, ui->shown_download);
@@ -679,12 +688,12 @@ static void print_help(FILE *stream) {
 		"  fast\n"
 		"  fast > file\n"
 		"\n"
-		"Choose at most one of --upload, --json, or --verbose.\n"
+		"Options can be combined when compatible.\n"
 		"\n"
 		"Options\n"
 		"  --upload, -u   Measure upload speed in addition to download speed\n"
-		"  --json         JSON output\n"
-		"  --verbose      Include latency and server location information\n"
+		"  --json         JSON output on stdout\n"
+		"  --verbose      Include latency and server location information in human-readable output\n"
 		"  --help, -h     Show this help\n",
 		stream
 	);
@@ -701,26 +710,20 @@ static bool parse_options(int argc, char **argv, options_t *options) {
 
 	memset(options, 0, sizeof(*options));
 	bool show_help = false;
-	int selected = 0;
 	for (;;) {
 		int idx = 0;
 		int c = getopt_long(argc, argv, "ujvh", long_options, &idx);
 		if (c == -1) break;
 		switch (c) {
-			case 'u': options->upload = true; selected += 1; break;
-			case 'j': options->json = true; selected += 1; break;
-			case 'v': options->verbose = true; options->upload = true; selected += 1; break;
-			case 'h': show_help = true; selected += 1; break;
+			case 'u': options->upload = true; break;
+			case 'j': options->json = true; break;
+			case 'v': options->verbose = true; break;
+			case 'h': show_help = true; break;
 			default: print_help(stderr); return false;
 		}
 	}
 	if (optind != argc) {
 		fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
-		print_help(stderr);
-		return false;
-	}
-	if (selected > 1) {
-		fputs("Select only one option at a time.\n", stderr);
 		print_help(stderr);
 		return false;
 	}
@@ -734,13 +737,20 @@ static bool parse_options(int argc, char **argv, options_t *options) {
 static void print_json_string(const char *s) {
 	putchar('"');
 	for (; *s; ++s) {
-		if (*s == '"' || *s == '\\') {
+		unsigned char ch = (unsigned char) *s;
+		if (ch == '"' || ch == '\\') {
 			putchar('\\');
-			putchar(*s);
-		} else if (*s == '\n') {
+			putchar(ch);
+		} else if (ch == '\n') {
 			fputs("\\n", stdout);
+		} else if (ch == '\r') {
+			fputs("\\r", stdout);
+		} else if (ch == '\t') {
+			fputs("\\t", stdout);
+		} else if (ch < 0x20) {
+			printf("\\u%04x", ch);
 		} else {
-			putchar(*s);
+			putchar(ch);
 		}
 	}
 	putchar('"');
@@ -748,7 +758,7 @@ static void print_json_string(const char *s) {
 
 static void text_output(const fast_info_t *fast, const options_t *options, const result_t *result) {
 	printf("%.2f Mbps\n", result->download);
-	if (options->upload) printf("%.2f Mbps\n", result->upload);
+	if (should_run_upload(options)) printf("%.2f Mbps\n", result->upload);
 	if (options->verbose) {
 		char servers[512];
 		join_servers(fast, servers, sizeof(servers));
@@ -761,11 +771,11 @@ static void text_output(const fast_info_t *fast, const options_t *options, const
 
 static void json_output(const fast_info_t *fast, const options_t *options, const result_t *result) {
 	printf("{\n  \"downloadSpeed\": %.6f,\n", result->download);
-	if (options->upload) printf("  \"uploadSpeed\": %.6f,\n", result->upload);
+	if (should_run_upload(options)) printf("  \"uploadSpeed\": %.6f,\n", result->upload);
 	printf("  \"downloadUnit\": \"Mbps\",\n");
-	if (options->upload) printf("  \"uploadUnit\": \"Mbps\",\n");
+	if (should_run_upload(options)) printf("  \"uploadUnit\": \"Mbps\",\n");
 	printf("  \"downloaded\": %.6f,\n", (double) result->downloaded / 1000000.0);
-	if (options->upload) printf("  \"uploaded\": %.6f,\n", (double) result->uploaded / 1000000.0);
+	if (should_run_upload(options)) printf("  \"uploaded\": %.6f,\n", (double) result->uploaded / 1000000.0);
 	printf("  \"latency\": %.0f,\n", result->unloaded_latency >= 0.0 ? result->unloaded_latency : 0.0);
 	printf("  \"bufferBloat\": %.0f,\n", result->loaded_latency >= 0.0 ? result->loaded_latency : 0.0);
 	printf("  \"userLocation\": ");
@@ -787,9 +797,12 @@ int main(int argc, char **argv) {
 	result_t result = { .unloaded_latency = -1.0, .loaded_latency = -1.0 };
 	double ping_samples[6];
 	int ping_count = 0;
+	bool run_upload = false;
 	bool ok = false;
+	const char *failure = NULL;
 
 	if (!parse_options(argc, argv, &options)) return 1;
+	run_upload = should_run_upload(&options);
     
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -804,7 +817,7 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
-	ui_start(&ui, options.json ? stderr : stdout);
+	ui_start(&ui, options.json ? NULL : stdout);
 	if (needs_latency(&options)) {
 		for (int i = 0; i < 6 && !g_stop; ++i) {
 			double ms = ping_once(fast.urls[0]);
@@ -815,18 +828,24 @@ int main(int argc, char **argv) {
 	}
 
 	ok = run_phase(&fast, &options, &ui, &result, false);
-	if (ok && options.upload) {
+	if (!ok && !g_stop) failure = "Download speed test failed\n";
+	if (ok && run_upload) {
 		ok = run_phase(&fast, &options, &ui, &result, true);
+		if (!ok && !g_stop) failure = "Upload speed test failed\n";
 	}
 
 	if (ui.tty) {
-		ui_render(&ui, &options, &fast, &result, UI_PHASE_DONE);
+		if (ok && !g_stop) ui_render(&ui, &options, &fast, &result, UI_PHASE_DONE);
 		ui_stop(&ui, true);
 	}
-	if (options.json) {
-		json_output(&fast, &options, &result);
-	} else if (!ui.tty) {
-		text_output(&fast, &options, &result);
+	if (ok && !g_stop) {
+		if (options.json) {
+			json_output(&fast, &options, &result);
+		} else if (!ui.tty) {
+			text_output(&fast, &options, &result);
+		}
+	} else if (failure) {
+		fputs(failure, stderr);
 	}
 
 	curl_global_cleanup();
