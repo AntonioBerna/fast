@@ -108,11 +108,6 @@ static bool needs_latency(const options_t *options) {
 }
 
 static bool should_run_upload(const options_t *options) {
-	/*
-	 * Historical compatibility: --verbose used to enable upload implicitly.
-	 * Keep that behavior for human-readable output, while leaving --upload as
-	 * the explicit feature flag and --json as an output-format flag.
-	 */
 	return options->upload || (options->verbose && !options->json);
 }
 
