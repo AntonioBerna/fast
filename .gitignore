@@ -3,3 +3,4 @@
 
 # Ignore build artifacts
 fast
+.build/

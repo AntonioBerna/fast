@@ -32,6 +32,7 @@ typedef struct {
 	bool upload;
 	bool json;
 	bool verbose;
+	bool progress;
 } options_t;
 
 typedef struct {
@@ -459,6 +460,28 @@ static void ui_render(ui_t *ui, const options_t *options, const fast_info_t *fas
 	fflush(ui->stream);
 }
 
+static void progress_emit(const options_t *options, const result_t *result, ui_phase_t phase, bool final) {
+	if (!options->progress) return;
+
+	const char *name = "download";
+	double download = result->cur_download;
+	double upload = result->cur_upload;
+
+	if (phase == UI_PHASE_UPLOAD) {
+		name = "upload";
+		download = result->download;
+	} else if (phase == UI_PHASE_DONE) {
+		name = "done";
+	}
+	if (final || phase == UI_PHASE_DONE) {
+		download = result->download;
+		upload = result->upload;
+	}
+
+	fprintf(stderr, "FAST_PROGRESS %s %.6f %.6f\n", name, download, upload);
+	fflush(stderr);
+}
+
 static void meter_push(meter_t *meter, size_t bytes, double t) {
 	while (meter->win_count > 0 && t - meter->win_time[meter->win_start] > 0.8) {
 		meter->win_total_bytes -= meter->win_bytes[meter->win_start];
@@ -552,8 +575,10 @@ static int meter_progress(void *userdata, curl_off_t dltotal, curl_off_t dlnow, 
 			return 1;
 		}
 	}
-	if (meter->ui->tty && t - meter->last_draw >= 0.05) {
-		ui_render(meter->ui, meter->options, meter->fast, meter->result, meter->upload ? UI_PHASE_UPLOAD : UI_PHASE_DOWNLOAD);
+	if ((meter->ui->tty || meter->options->progress) && t - meter->last_draw >= 0.05) {
+		ui_phase_t phase = meter->upload ? UI_PHASE_UPLOAD : UI_PHASE_DOWNLOAD;
+		ui_render(meter->ui, meter->options, meter->fast, meter->result, phase);
+		progress_emit(meter->options, meter->result, phase, false);
 		meter->last_draw = t;
 	}
 	return 0;
@@ -674,6 +699,7 @@ static bool run_phase(const fast_info_t *fast, const options_t *options, ui_t *u
 		result->download = meter_final(&meter);
 		result->downloaded = meter.total_bytes;
 	}
+	if (ok) progress_emit(options, result, upload ? UI_PHASE_UPLOAD : UI_PHASE_DOWNLOAD, true);
 	return ok;
 }
 
@@ -688,6 +714,7 @@ static void print_help(FILE *stream) {
 		"Options\n"
 		"  --upload, -u   Measure upload speed in addition to download speed\n"
 		"  --json         JSON output on stdout\n"
+		"  --progress     Emit progress events on stderr\n"
 		"  --verbose      Include latency and server location information in human-readable output\n"
 		"  --help, -h     Show this help\n",
 		stream
@@ -695,9 +722,11 @@ static void print_help(FILE *stream) {
 }
 
 static bool parse_options(int argc, char **argv, options_t *options) {
+	enum { OPT_PROGRESS = 1000 };
 	static const struct option long_options[] = {
 		{ "upload", no_argument, NULL, 'u' },
 		{ "json", no_argument, NULL, 'j' },
+		{ "progress", no_argument, NULL, OPT_PROGRESS },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
@@ -712,6 +741,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
 		switch (c) {
 			case 'u': options->upload = true; break;
 			case 'j': options->json = true; break;
+			case OPT_PROGRESS: options->progress = true; break;
 			case 'v': options->verbose = true; break;
 			case 'h': show_help = true; break;
 			default: print_help(stderr); return false;
@@ -833,6 +863,7 @@ int main(int argc, char **argv) {
 		if (ok && !g_stop) ui_render(&ui, &options, &fast, &result, UI_PHASE_DONE);
 		ui_stop(&ui, true);
 	}
+	if (ok && !g_stop) progress_emit(&options, &result, UI_PHASE_DONE, true);
 	if (ok && !g_stop) {
 		if (options.json) {
 			json_output(&fast, &options, &result);

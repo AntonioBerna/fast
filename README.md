@@ -67,11 +67,12 @@ Usage
   fast
   fast > file
 
-Choose at most one of --upload, --json, or --verbose.
+Options can be combined when compatible.
 
 Options
   --upload, -u   Measure upload speed in addition to download speed
-  --json         JSON output
-  --verbose      Include latency and server location information
+  --json         JSON output on stdout
+  --progress     Emit progress events on stderr
+  --verbose      Include latency and server location information in human-readable output
   --help, -h     Show this help
 ```

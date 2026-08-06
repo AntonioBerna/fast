@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UserNotifications
 
 enum SpeedTestViewState: Equatable {
     case idle
@@ -14,6 +15,7 @@ final class DashboardViewModel: ObservableObject {
     @Published private(set) var latestResult: SpeedTestResult?
     @Published private(set) var records: [SpeedTestRecord] = []
     @Published private(set) var errorMessage: String?
+    @Published private(set) var currentProgress: SpeedTestProgress?
     @Published var selectedHistoryMetric: HistoryMetric = .download
 
     @Published var runUploadTest: Bool {
@@ -50,7 +52,7 @@ final class DashboardViewModel: ObservableObject {
     }
 
     var hasDisplayResult: Bool {
-        latestResult != nil || latestRecord != nil
+        currentProgress != nil || latestResult != nil || latestRecord != nil
     }
 
     var latestRecord: SpeedTestRecord? {
@@ -58,35 +60,75 @@ final class DashboardViewModel: ObservableObject {
     }
 
     var displayDownloadSpeed: Double? {
-        latestResult?.downloadSpeed ?? latestRecord?.downloadSpeed
+        if isTesting {
+            return currentProgress?.downloadSpeed
+        }
+
+        return latestResult?.downloadSpeed ?? latestRecord?.downloadSpeed
     }
 
     var displayUploadSpeed: Double? {
+        if isTesting {
+            return currentProgress?.uploadSpeed
+        }
+
         if let latestResult {
-            latestResult.uploadSpeed
+            return latestResult.uploadSpeed
         } else {
-            latestRecord?.uploadSpeed
+            return latestRecord?.uploadSpeed
         }
     }
 
     var displayLatency: Double? {
-        latestResult?.latency ?? latestRecord?.latency
+        if isTesting {
+            return nil
+        }
+
+        return latestResult?.latency ?? latestRecord?.latency
     }
 
     var displayBufferBloat: Double? {
-        latestResult?.bufferBloat ?? latestRecord?.bufferBloat
+        if isTesting {
+            return nil
+        }
+
+        return latestResult?.bufferBloat ?? latestRecord?.bufferBloat
     }
 
     var displayServer: String? {
-        latestResult?.primaryServer ?? latestRecord?.server
+        if isTesting {
+            return nil
+        }
+
+        return latestResult?.primaryServer ?? latestRecord?.server
     }
 
     var displayUserLocation: String? {
-        latestResult?.userLocation ?? latestRecord?.userLocation
+        if isTesting {
+            return nil
+        }
+
+        return latestResult?.userLocation ?? latestRecord?.userLocation
     }
 
     var displayUserIp: String? {
-        latestResult?.userIp ?? latestRecord?.userIp
+        if isTesting {
+            return nil
+        }
+
+        return latestResult?.userIp ?? latestRecord?.userIp
+    }
+
+    var displayPrimarySpeed: Double? {
+        if currentProgress?.phase == .upload {
+            return displayUploadSpeed
+        }
+
+        return displayDownloadSpeed
+    }
+
+    var displayPrimaryTitle: String {
+        currentProgress?.phase == .upload ? "Upload" : "Download"
     }
 
     func loadHistory() async {
@@ -105,20 +147,39 @@ final class DashboardViewModel: ObservableObject {
 
         state = .testing
         errorMessage = nil
+        currentProgress = nil
 
         do {
-            let result = try await fastService.runSpeedTest(includeUpload: runUploadTest)
+            let result = try await fastService.runSpeedTest(includeUpload: runUploadTest) { [weak self] progress in
+                Task { @MainActor in
+                    self?.currentProgress = progress
+                }
+            }
             latestResult = result
+            currentProgress = nil
             state = .success
+            notifySpeedTestFinished(result)
 
             guard saveHistory else { return }
 
             let record = SpeedTestRecord(result: result)
             records = try await historyService.append(record)
         } catch {
+            currentProgress = nil
             state = .failure
             errorMessage = userFacingMessage(for: error)
+            notifySpeedTestFailed(errorMessage ?? "Unable to complete the test.")
             print("Speed test failed: \(error.localizedDescription)")
+        }
+    }
+
+    func clearHistory() async {
+        do {
+            try await historyService.deleteAllRecords()
+            records = []
+        } catch {
+            errorMessage = "Unable to clear history."
+            print("Unable to clear history: \(error.localizedDescription)")
         }
     }
 
@@ -136,6 +197,51 @@ final class DashboardViewModel: ObservableObject {
         }
 
         return "Unable to complete the test. Please check your internet connection and try again."
+    }
+
+    private func notifySpeedTestFinished(_ result: SpeedTestResult) {
+        let download = result.downloadSpeed.formatted(.number.precision(.fractionLength(1)))
+        let body: String
+
+        if let uploadSpeed = result.uploadSpeed {
+            let upload = uploadSpeed.formatted(.number.precision(.fractionLength(1)))
+            body = "Download \(download) Mbps, upload \(upload) Mbps"
+        } else {
+            body = "Download \(download) Mbps"
+        }
+
+        sendSystemNotification(title: "Fast test complete", body: body)
+    }
+
+    private func notifySpeedTestFailed(_ message: String) {
+        sendSystemNotification(title: "Fast test failed", body: message)
+    }
+
+    private func sendSystemNotification(title: String, body: String) {
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            let canNotify: Bool
+
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                canNotify = true
+            case .notDetermined:
+                canNotify = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+            default:
+                canNotify = false
+            }
+
+            guard canNotify else { return }
+
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+
+            let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+            try? await center.add(request)
+        }
     }
 }
 

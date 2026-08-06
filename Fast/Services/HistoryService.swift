@@ -53,6 +53,12 @@ actor HistoryService {
         try data.write(to: url, options: [.atomic])
     }
 
+    func deleteAllRecords() throws {
+        let url = try historyFileURL()
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        try fileManager.removeItem(at: url)
+    }
+
     private func historyFileURL() throws -> URL {
         guard let applicationSupportURL = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw HistoryServiceError.applicationSupportUnavailable
